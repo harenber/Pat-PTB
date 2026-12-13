@@ -60,7 +60,7 @@ func TestDefaultAddresses(t *testing.T) {
 func TestProcessResponse(t *testing.T) {
 	m := &Modem{
 		state:     StateDisconnected,
-		listeners: make([]func(Event), 0),
+		listeners: make(map[uint64]func(Event)),
 	}
 
 	tests := []struct {
@@ -100,7 +100,7 @@ func TestProcessResponse(t *testing.T) {
 func TestEventListener(t *testing.T) {
 	m := &Modem{
 		state:     StateDisconnected,
-		listeners: make([]func(Event), 0),
+		listeners: make(map[uint64]func(Event)),
 	}
 
 	eventReceived := false
@@ -147,10 +147,10 @@ func TestModemConnection(t *testing.T) {
 }
 
 func TestConnClose(t *testing.T) {
-	// Test that closing a connection twice doesn't panic
-	c := &Conn{
-		closed: false,
-	}
+	// Test that closing a connection twice doesn't panic, even on a dead modem
+	m, _ := openFake(t)
+	m.Close()
+	c := &Conn{modem: m}
 
 	err := c.Close()
 	if err != nil {

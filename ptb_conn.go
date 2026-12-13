@@ -10,12 +10,12 @@ import (
 
 // Conn represents an established connection through PTB
 type Conn struct {
-	modem              *Modem
-	remotecall         string
-	localcall          string
-	closed             bool
-	mu                 sync.Mutex
-	disconnectListener func(Event)
+	modem          *Modem
+	remotecall     string
+	localcall      string
+	closed         bool
+	mu             sync.Mutex
+	removeListener func()
 }
 
 // Read reads data from the data socket
@@ -63,12 +63,12 @@ func (c *Conn) Close() error {
 		return nil
 	}
 	c.closed = true
-	listener := c.disconnectListener
+	removeListener := c.removeListener
 	c.mu.Unlock()
 
 	// Remove the disconnect listener
-	if listener != nil {
-		c.modem.RemoveListener(listener)
+	if removeListener != nil {
+		removeListener()
 	}
 
 	// Disconnect from remote
@@ -125,10 +125,13 @@ func (c *Conn) setupDisconnectListener() {
 			c.mu.Lock()
 			if !c.closed {
 				c.closed = true
+				removeListener := c.removeListener
 				c.mu.Unlock()
 
 				// Remove the listener to prevent it from being called again
-				c.modem.RemoveListener(c.disconnectListener)
+				if removeListener != nil {
+					removeListener()
+				}
 
 				// Interrupt any blocking Read operations
 				c.modem.interruptRead()
@@ -145,8 +148,9 @@ func (c *Conn) setupDisconnectListener() {
 		}
 	}
 
-	c.disconnectListener = listener
-	c.modem.AddListener(listener)
+	c.mu.Lock()
+	c.removeListener = c.modem.AddListener(listener)
+	c.mu.Unlock()
 }
 
 // Implement net.Conn interface

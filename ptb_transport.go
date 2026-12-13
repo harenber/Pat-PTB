@@ -19,7 +19,14 @@ import (
 const (
 	DefaultAddr     = "localhost:8300"
 	DefaultDataAddr = "localhost:8301"
+
+	// closeTimeout bounds how long Close waits for an active link to disconnect.
+	closeTimeout = 5 * time.Second
 )
+
+// ErrModemClosed is returned when the PTB command connection has been lost
+// or the modem has been closed.
+var ErrModemClosed = errors.New("ptb: modem closed")
 
 // Modem represents a PTB (PACTOR-TCP-Bridge) connection
 type Modem struct {
@@ -33,8 +40,15 @@ type Modem struct {
 	cmdReader *bufio.Reader
 	mu        sync.Mutex
 
-	listeners []func(Event)
-	eventsMu  sync.RWMutex
+	listeners  map[uint64]func(Event)
+	listenerID uint64
+	eventsMu   sync.RWMutex
+
+	// done is closed when the command connection is lost or the modem is closed.
+	done      chan struct{}
+	doneOnce  sync.Once
+	err       error // reason for done, set before done is closed
+	closeOnce sync.Once
 
 	state      ModemState
 	remotecall string
@@ -96,7 +110,8 @@ func OpenTCP(addr, dataAddr, mycall string) (*Modem, error) {
 		addr:           addr,
 		dataAddr:       dataAddr,
 		mycall:         mycall,
-		listeners:      make([]func(Event), 0),
+		listeners:      make(map[uint64]func(Event)),
+		done:           make(chan struct{}),
 		state:          StateDisconnected,
 		debug:          true,
 		deadlineCancel: make(chan struct{}),
@@ -147,8 +162,29 @@ func (m *Modem) initialize() error {
 	return nil
 }
 
+// markDone records why the modem stopped working and closes m.done (once).
+func (m *Modem) markDone(err error) {
+	m.doneOnce.Do(func() {
+		m.err = err
+		close(m.done)
+	})
+}
+
+// closedErr returns the reason the modem is unusable, or nil if it is alive.
+func (m *Modem) closedErr() error {
+	select {
+	case <-m.done:
+		return m.err
+	default:
+		return nil
+	}
+}
+
 // sendCommand sends a command to the command socket
 func (m *Modem) sendCommand(cmd string) error {
+	if err := m.closedErr(); err != nil {
+		return err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -172,6 +208,7 @@ func (m *Modem) handleEvents() {
 			if m.debug {
 				log.Printf("PTB RX error: %v", err)
 			}
+			m.markDone(fmt.Errorf("%w: %v", ErrModemClosed, err))
 			m.notifyListeners(Event{Type: EventError, Data: err.Error()})
 			return
 		}
@@ -257,8 +294,7 @@ func (m *Modem) Dial(targetcall string) (*Conn, error) {
 		}
 	}
 
-	m.AddListener(listener)
-	defer m.RemoveListener(listener)
+	defer m.AddListener(listener)()
 
 	select {
 	case success := <-connected:
@@ -305,6 +341,9 @@ func (m *Modem) Disconnect() {
 	if m.debug {
 		log.Printf("PTB Disconnect requested.")
 	}
+	if m.closedErr() != nil {
+		return // nothing to disconnect, the command connection is gone
+	}
 	// we have to ensure that all data is in the modem before calling "D" to avoid a race condition
 	time.Sleep(4 * time.Second)
 	//m.sendCommand("%C")         //clear the buffer to avoid modem lockup
@@ -312,31 +351,26 @@ func (m *Modem) Disconnect() {
 	if err != nil {
 		log.Printf("ptb: error sending D command: %s", err)
 	}
-	for {
-		if m.state == StateDisconnected {
-			break
-		}
+	for m.state != StateDisconnected && m.closedErr() == nil {
 		time.Sleep(100 * time.Millisecond)
 	}
 }
 
-// AddListener registers an event listener
-func (m *Modem) AddListener(fn func(Event)) {
+// AddListener registers an event listener. The returned function removes it
+// again; it is safe to call more than once.
+func (m *Modem) AddListener(fn func(Event)) (remove func()) {
 	m.eventsMu.Lock()
 	defer m.eventsMu.Unlock()
-	m.listeners = append(m.listeners, fn)
-}
-
-// RemoveListener removes an event listener
-func (m *Modem) RemoveListener(fn func(Event)) {
-	m.eventsMu.Lock()
-	defer m.eventsMu.Unlock()
-	for i, l := range m.listeners {
-		// Compare function pointers - this is a simple approach
-		if &l == &fn {
-			m.listeners = append(m.listeners[:i], m.listeners[i+1:]...)
-			return
-		}
+	if m.listeners == nil {
+		m.listeners = make(map[uint64]func(Event))
+	}
+	m.listenerID++
+	id := m.listenerID
+	m.listeners[id] = fn
+	return func() {
+		m.eventsMu.Lock()
+		defer m.eventsMu.Unlock()
+		delete(m.listeners, id)
 	}
 }
 
@@ -354,28 +388,27 @@ func (m *Modem) SetDebug(debug bool) {
 	m.debug = debug
 }
 
-// Close closes the PTB connection
+// Close closes the PTB connection. It is safe to call more than once.
 func (m *Modem) Close() error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	var err error
+	m.closeOnce.Do(func() { err = m.close() })
+	return err
+}
 
+func (m *Modem) close() error {
 	var errs []error
 
 	if m.cmdConn != nil {
-		// Send disconnect if connected
-		if m.state != StateDisconnected {
+		// Send disconnect if connected, and wait (bounded) for the link to drop
+		if m.state != StateDisconnected && m.closedErr() == nil {
 			err := m.sendCommand("DD")
 			if err != nil {
 				log.Printf("ptb: error sending DD command: %s", err)
 			}
-			time.Sleep(100 * time.Millisecond)
-		}
-		// Wait until state is Ready or Closed before proceeding
-		for {
-			if m.state == StateDisconnected {
-				break
+			deadline := time.Now().Add(closeTimeout)
+			for m.state != StateDisconnected && m.closedErr() == nil && time.Now().Before(deadline) {
+				time.Sleep(100 * time.Millisecond)
 			}
-			time.Sleep(100 * time.Millisecond)
 		}
 
 		if err := m.cmdConn.Close(); err != nil {
@@ -388,6 +421,8 @@ func (m *Modem) Close() error {
 			errs = append(errs, err)
 		}
 	}
+
+	m.markDone(ErrModemClosed)
 
 	if len(errs) > 0 {
 		return fmt.Errorf("errors closing PTB: %v", errs)
@@ -404,14 +439,18 @@ func (m *Modem) Ping() error {
 	if m.cmdConn == nil {
 		return errors.New("not connected")
 	}
+	if err := m.closedErr(); err != nil {
+		return err
+	}
 
-	// Set a short deadline for the ping
-	err := m.cmdConn.SetDeadline(time.Now().Add(2 * time.Second))
+	// Set a short write deadline for the ping (not a read deadline, which
+	// would interfere with the event loop reading the same socket)
+	err := m.cmdConn.SetWriteDeadline(time.Now().Add(2 * time.Second))
 	if err != nil {
 		log.Printf("ptb: error setting deadline: %s", err)
 	}
 	defer func() {
-		err := m.cmdConn.SetDeadline(time.Time{})
+		err := m.cmdConn.SetWriteDeadline(time.Time{})
 		if err != nil {
 			log.Printf("ptb: error setting deadline: %s", err)
 		}
